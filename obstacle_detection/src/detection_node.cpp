@@ -1,5 +1,6 @@
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -113,6 +114,10 @@ private:
   // Processing engines
   ClusterEngine cluster_engine_;
   TrackerEngine tracker_engine_;
+  // processCostmap() (timer) and onPredictions() (subscription) run in different callback groups of the
+  // multi-threaded executor, i.e. possibly at the same time, and both change the tracker's tracks: every
+  // access to tracker_engine_ holds this mutex
+  std::mutex tracker_mutex_;
 
   // State
   std::unordered_map<int64_t, nav2_dynamic_interface::msg::Obstacle> cached_predictions_;
@@ -133,8 +138,12 @@ private:
     // Step 1: Cluster detection
     std::vector<BlobCluster> clusters = cluster_engine_.extract(costmap, cost_threshold);
 
-    // Step 2: Multi-hypothesis tracking
-    std::vector<ObstacleTrack> tracks = tracker_engine_.update(clusters);
+    // Step 2: Multi-hypothesis tracking (update() returns a copy of the tracks, used below without the lock)
+    std::vector<ObstacleTrack> tracks;
+    {
+      std::lock_guard<std::mutex> lock(tracker_mutex_);
+      tracks = tracker_engine_.update(clusters);
+    }
 
     rclcpp::Time now = this->get_clock()->now();
 
@@ -155,11 +164,8 @@ private:
     const std::vector<ObstacleTrack> & tracks,
     const rclcpp::Time & stamp)
   {
-    if (tracks.empty()) {
-      RCLCPP_DEBUG(get_logger(), "No tracks to publish");
-      return;
-    }
-
+    // Published also without tracks: an empty message tells the predictor that this cycle saw no obstacle, so it
+    // counts the missed cycles and removes vanished obstacles (without a message it keeps its last prediction).
     nav2_dynamic_interface::msg::ObstacleArray msg;
     msg.header.stamp = stamp;
     msg.header.frame_id = costmap_ros_->getGlobalFrameID();
@@ -218,7 +224,10 @@ private:
     }
 
     // Update tracker's expectations for next cycle
-    tracker_engine_.updatePredictedPositions(predicted_t1);
+    {
+      std::lock_guard<std::mutex> lock(tracker_mutex_);
+      tracker_engine_.updatePredictedPositions(predicted_t1);
+    }
 
     RCLCPP_DEBUG(
       get_logger(),
