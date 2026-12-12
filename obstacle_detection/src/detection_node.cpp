@@ -1,5 +1,6 @@
 #include <chrono>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -62,11 +63,13 @@ public:
     tracker_engine_.set_gate_distance(gate_distance);
     tracker_engine_.set_max_missed(max_missed);
 
-    // Set fixed prediction interval (uniform timestep for future predictions)
-    double pred_dt_sec = this->declare_parameter<double>("prediction.delta_time", 0.2);
-    prediction_dt_.sec = static_cast<int32_t>(pred_dt_sec);
-    prediction_dt_.nanosec = static_cast<uint32_t>(
-      (pred_dt_sec - static_cast<double>(prediction_dt_.sec)) * 1e9);
+    // Period of the detection cycle. The predictor gets the same value (launch argument detection_period_seconds in
+    // nav2_dynamic's obstacle_tracking.launch.py) and uses it as the time step of its predicted sequences, because
+    // onPredictions() takes positions[1] as the obstacle's position at the next cycle.
+    const double detection_period_sec = this->declare_parameter<double>("detection_period_seconds", 0.2);
+    if (detection_period_sec <= 0.0) {
+      throw std::invalid_argument("detection_period_seconds must be > 0");
+    }
 
     // Publisher: send detections to predictor
     detections_pub_ = this->create_publisher<nav2_dynamic_interface::msg::ObstacleArray>(
@@ -82,7 +85,7 @@ public:
 
     // Start periodic processing timer
     timer_ = this->create_wall_timer(
-      std::chrono::milliseconds(200),
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(detection_period_sec)),
       std::bind(&DetectionNode::processCostmap, this),
       timer_cb_group_);
 
@@ -111,16 +114,13 @@ private:
   ClusterEngine cluster_engine_;
   TrackerEngine tracker_engine_;
 
-  // Configuration
-  builtin_interfaces::msg::Duration prediction_dt_;  // Fixed prediction timestep
-
   // State
   std::unordered_map<int64_t, nav2_dynamic_interface::msg::Obstacle> cached_predictions_;
 
   /**
    * @brief Main processing loop: detect, track, publish detections
    *
-   * Executes at fixed rate (200ms default):
+   * Executes every detection_period_seconds (0.2 s by default):
    * 1. Extract blob clusters from costmap
    * 2. Update tracker with detections (Hungarian matching)
    * 3. Publish current detections to predictor
@@ -139,14 +139,13 @@ private:
     rclcpp::Time now = this->get_clock()->now();
 
     // Step 3: Publish detections to predictor
-    publishDetections(tracks, prediction_dt_, now);
+    publishDetections(tracks, now);
   }
 
   /**
    * @brief Publish current detections to predictor
    *
    * @param tracks Current obstacle tracks from tracker
-   * @param dt_prediction Fixed timestep for prediction spacing
    * @param stamp Current timestamp
    *
    * Publishes current obstacle states on "obstacles_detected" topic.
@@ -154,7 +153,6 @@ private:
    */
   void publishDetections(
     const std::vector<ObstacleTrack> & tracks,
-    const builtin_interfaces::msg::Duration & dt_prediction,
     const rclcpp::Time & stamp)
   {
     if (tracks.empty()) {
